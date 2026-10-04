@@ -81,11 +81,9 @@ export default function StakingPage({ subnets, apiUrl, netuid, onNetuidChange, s
           <button onClick={() => onNavigate('news')} className="text-sm font-medium tracking-widest uppercase text-zinc-400 hover:text-zinc-600 pb-0.5">News</button>
         </div>
       </div>
-      {(stakingState.pending || stakingState.stale) && (
-        <div className={`border px-4 py-3 text-xs font-mono ${stakingState.pending ? 'border-blue-200 bg-blue-50 text-blue-700' : 'border-amber-200 bg-amber-50 text-amber-700'}`}>
-          {stakingState.pending
-            ? '该子网 APY 快照等待后台更新。'
-            : `显示上次快照（${stakingState.updatedAt ? new Date(stakingState.updatedAt).toLocaleString() : '时间未知'}）；等待后台刷新。`}
+      {stakingState.pending && (
+        <div className="border border-blue-200 bg-blue-50 px-4 py-3 text-xs font-mono text-blue-700">
+          该子网 APY 快照等待后台更新。
         </div>
       )}
       {/* Subnet + Calculator row */}
