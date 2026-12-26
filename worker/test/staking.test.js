@@ -84,11 +84,11 @@ test('protected manual staking refresh still calls upstream and writes KV', asyn
   globalThis.fetch = async input => {
     const url = new URL(input);
     calls.push(url.pathname);
-    if (url.pathname.endsWith('/dtao/validator/yield/latest/v1')) {
-      return jsonResponse({ data: [{ name: 'Manual', hotkey: { ss58: 'manual-hotkey' }, stake: 2_000_000_000, one_day_apy: 0.12 }] });
+    if (url.pathname.endsWith('/validators/yield')) {
+      return jsonResponse({ data: [{ name: 'Manual', hotkey: 'manual-hotkey', stake: 2_000_000_000, one_day_apy: 0.12 }] });
     }
-    if (url.pathname.endsWith('/dtao/validator/latest/v1')) {
-      return jsonResponse({ data: [{ hotkey: { ss58: 'manual-hotkey' }, take: 0.1 }] });
+    if (url.pathname.endsWith('/validators')) {
+      return jsonResponse({ data: [{ hotkey: 'manual-hotkey', take: 0.1 }] });
     }
     throw new Error(`unexpected URL ${url}`);
   };
@@ -96,7 +96,7 @@ test('protected manual staking refresh still calls upstream and writes KV', asyn
     const response = await worker.fetch(new Request('https://worker.test/refresh?token=refresh-token&type=staking&netuid=9', { method: 'POST' }), envWith(kv));
     assert.equal(response.status, 200);
     assert.ok(kv.values.has('taoflow_staking_9'));
-    assert.ok(calls.some(path => path.endsWith('/dtao/validator/yield/latest/v1')));
+    assert.ok(calls.some(path => path.endsWith('/validators/yield')));
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -139,16 +139,16 @@ test('warm-up shares one take map request and never exceeds configured concurren
   let maxActiveYieldCalls = 0;
   globalThis.fetch = async input => {
     const url = new URL(input);
-    if (url.pathname.endsWith('/dtao/validator/latest/v1')) {
+    if (url.pathname.endsWith('/validators')) {
       takeMapCalls += 1;
       return jsonResponse({ data: [] });
     }
-    if (url.pathname.endsWith('/dtao/validator/yield/latest/v1')) {
+    if (url.pathname.endsWith('/validators/yield')) {
       activeYieldCalls += 1;
       maxActiveYieldCalls = Math.max(maxActiveYieldCalls, activeYieldCalls);
       await new Promise(resolve => setTimeout(resolve, 15));
       activeYieldCalls -= 1;
-      return jsonResponse({ data: [{ name: 'Warm', hotkey: { ss58: 'warm-hotkey' }, stake: 1_000_000_000 }] });
+      return jsonResponse({ data: [{ name: 'Warm', hotkey: 'warm-hotkey', stake: 1_000_000_000 }] });
     }
     throw new Error(`unexpected URL ${url}`);
   };

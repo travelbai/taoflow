@@ -13,7 +13,7 @@ function getCorsHeaders(request) {
   };
 }
 
-const API = 'https://api.taostats.io/api';
+const API = 'https://api.taostats.io/v1';
 const RAO = 1_000_000_000;
 
 // Constant-time string comparison — avoid early-exit timing leaks on secret tokens
@@ -154,6 +154,33 @@ function calculateFlows(currentTaoMap, history, now) {
   return flows;
 }
 
+// The new API splits subnet and market snapshots into separate resources.
+async function fetchSubnetInputs(env) {
+  const [metrics, settings, identities, market, registrations] = await Promise.all([
+    fetchPages(env, '/subnets/metrics', {}, 3),
+    fetchPages(env, '/subnets/hyperparameters', {}, 3),
+    fetchPages(env, '/subnets/identities', {}, 3),
+    fetchPages(env, '/subnets/pools/aggregate', {}, 3),
+    fetchPages(env, '/subnets/registrations', { order_by: 'timestamp', order_dir: 'desc', timestamp_start: Math.floor(Date.now() / 1000) - 7 * 86400 }, 3),
+  ]);
+  if (!metrics.length || !settings.length) throw new Error('empty Taostats subnet data');
+  const byId = rows => Object.fromEntries(rows.map(row => [row.netuid, row]));
+  const settingsMap = byId(settings);
+  const identityMap = byId(identities);
+  const marketMap = byId(market);
+  const registered = {};
+  for (const row of registrations) {
+    if (row.netuid != null && !registered[row.netuid]) registered[row.netuid] = row.timestamp;
+  }
+  return metrics.map(metric => ({
+    ...metric,
+    subtoken_enabled: settingsMap[metric.netuid]?.subnet_is_active === true,
+    registered_at: registered[metric.netuid] ?? null,
+    identity_name: identityMap[metric.netuid]?.subnet_name ?? '',
+    price_change_1_day: marketMap[metric.netuid]?.price_change_1_day ?? null,
+  }));
+}
+
 function buildSubnetList(subnets, pools, flows, prevSignals = {}, whaleFlows = {}, taoPrice = 0) {
   const poolMap = Object.fromEntries(pools.map(p => [p.netuid, p]));
   const activeSubnets = subnets.filter(s => s.netuid > 0 && s.subtoken_enabled === true);
@@ -163,9 +190,9 @@ function buildSubnetList(subnets, pools, flows, prevSignals = {}, whaleFlows = {
   const result = activeSubnets.map(s => {
     const pool = poolMap[s.netuid] ?? {};
     const price = Number(pool.price ?? 0);
-    const priceChange = Number(pool.price_change_1_day ?? 0);
+    const priceChange = Number(s.price_change_1_day ?? 0);
     const emissionPct = Number(s.emission ?? 0) / BLOCK_EMISSION_RAO * 100;
-    const taoIn = Number(pool.total_tao ?? 0) / RAO;
+    const taoIn = Number(pool.tao_in_pool ?? 0) / RAO;
     const tvlUsd = +(taoIn * taoPrice).toFixed(2);
     const subnetFlows = flows[s.netuid] ?? {};
 
@@ -189,7 +216,7 @@ function buildSubnetList(subnets, pools, flows, prevSignals = {}, whaleFlows = {
 
     return {
       id: s.netuid,
-      name: (pool.name && pool.name !== 'Unknown' ? pool.name : ''),
+      name: s.identity_name || pool.symbol || '',
       price: +price.toFixed(8),
       priceChange: +priceChange.toFixed(2),
       netFlow4H:  Math.round(subnetFlows.netFlow4H  ?? 0),
@@ -211,12 +238,13 @@ async function refreshCore(env) {
   const now = Math.floor(Date.now() / 1000);
 
   const [subnets, pools, priceResp] = await Promise.all([
-    fetchPages(env, '/subnet/latest/v1', {}, 3),
-    fetchPages(env, '/dtao/pool/latest/v1', {}, 3),
+    fetchSubnetInputs(env),
+    fetchPages(env, '/subnets/pools', {}, 3),
     fetch('https://api.coingecko.com/api/v3/simple/price?ids=bittensor&vs_currencies=usd', {
       headers: { 'User-Agent': 'TaoFlow/2.0 (https://taoflow.pages.dev)' },
     }).then(r => r.json()).catch(() => null),
   ]);
+  if (!pools.length) throw new Error('empty Taostats pool data');
   // Read KV once — used for cachedPrice fallback + meta reuse
   const [cached, taoHistory] = await Promise.all([
     env.TAOFLOW_KV.get('taoflow_data', { type: 'json' }),
@@ -230,7 +258,7 @@ async function refreshCore(env) {
   // Build current total_tao snapshot for 4H flow calculation
   const currentTaoMap = {};
   for (const p of pools) {
-    if (p.netuid != null) currentTaoMap[p.netuid] = Number(p.total_tao ?? 0);
+    if (p.netuid != null && p.tao_in_pool != null) currentTaoMap[p.netuid] = Number(p.tao_in_pool);
   }
 
   const history = compactTaoHistory(taoHistory, now);
@@ -243,7 +271,12 @@ async function refreshCore(env) {
 
   await sleep(500);
 
-  const tradesRaw = await fetchPages(env, '/dtao/trade/v1', { timestamp_start: now - 24 * 3600, limit: 200 }, 1).catch(() => []);
+  const tradesRaw = await fetchPages(env, '/subnets/trades', {
+    timestamp_start: now - 24 * 3600,
+    tao_value_min: WHALE_THRESHOLD * RAO,
+    order_by: 'timestamp',
+    order_dir: 'desc',
+  }, 1).catch(() => []);
 
   // Compute per-subnet whale signals from large single-wallet trades
   const whaleFlows = {}; // { [netuid]: { in: max, out: max } }
@@ -262,6 +295,7 @@ async function refreshCore(env) {
   }
 
   const { subnets: subnetList, signals } = buildSubnetList(subnets, pools, flows, prevSignals, whaleFlows, taoPrice);
+  if (!subnetList.length) throw new Error('empty active Taostats subnet list');
   const totalSlots = subnets.filter(s => s.netuid > 0).length;
 
   const data = {
@@ -292,11 +326,11 @@ async function refresh(env) {
   }
 
   const [regCostResp, recentRegsResp] = await Promise.all([
-    apiFetch(env, '/stats/latest/v1', { limit: 1 }),
-    apiFetch(env, '/subnet/registration/v1', { limit: 5, order: 'timestamp_desc' }),
+    apiFetch(env, '/subnets/registration-cost'),
+    apiFetch(env, '/subnets/registrations', { limit: 5, order_by: 'timestamp', order_dir: 'desc' }),
   ]);
 
-  const recycleFee = Math.round(rao(regCostResp.data?.[0]?.subnet_registration_cost ?? regCostResp.data?.[0]?.registration_cost ?? 0));
+  const recycleFee = Math.round(rao(regCostResp.data?.registration_cost ?? 0));
   const prevFee = cached.meta?.recycleFee ?? 0;
   const prevUp = cached.meta?.recycleFeeUp ?? false;
   // Hold last direction across plateaus so the indicator reflects the trend, not just per-refresh delta
@@ -306,7 +340,7 @@ async function refresh(env) {
     type: 'registration',
     timestamp: r.timestamp ?? r.created_at ?? '',
     title: `SN${r.netuid} 注册成功`,
-    creator: r.owner?.ss58 ?? r.creator ?? '',
+    creator: r.owner ?? r.registered_by ?? '',
     fee: Math.round(rao(r.registration_cost ?? r.cost ?? 0)),
     feeTrend: 'flat',
   }));
@@ -331,10 +365,10 @@ const TAKE_CACHE_KEY = 'taoflow_take_map';
 async function getTakeMap(env) {
   const cached = await env.TAOFLOW_KV.get(TAKE_CACHE_KEY, { type: 'json' });
   if (cached && Date.now() - cached.ts < 7 * 24 * 60 * 60 * 1000) return cached.map;
-  const raw = await fetchPages(env, '/dtao/validator/latest/v1', {}, 10);
+  const raw = await fetchPages(env, '/validators', {}, 10);
   const map = {};
   for (const v of raw) {
-    const hk = v.hotkey?.ss58 || '';
+    const hk = (typeof v.hotkey === 'string' ? v.hotkey : v.hotkey?.ss58) || '';
     if (hk) map[hk] = +(Number(v.take ?? 0) * 100).toFixed(2);
   }
   await env.TAOFLOW_KV.put(TAKE_CACHE_KEY, JSON.stringify({ map, ts: Date.now() }));
@@ -355,12 +389,12 @@ function isStakingSnapshotStale(snapshot, now = Date.now()) {
 // batch share its one global validator-take lookup across every subnet.
 async function fetchStakingForNetuid(env, netuid, takeMap) {
   const [yieldRaw, resolvedTakeMap] = await Promise.all([
-    fetchPages(env, '/dtao/validator/yield/latest/v1', { netuid }, 5),
+    fetchPages(env, '/validators/yield', { netuid }, 5),
     takeMap === undefined ? getTakeMap(env) : Promise.resolve(takeMap),
   ]);
   if (!Array.isArray(yieldRaw)) throw new Error(`invalid staking response for netuid ${netuid}`);
   const data = yieldRaw.map(v => {
-    const hk = v.hotkey?.ss58 || '';
+    const hk = (typeof v.hotkey === 'string' ? v.hotkey : v.hotkey?.ss58) || '';
     return {
       name: v.name || '',
       hotkey: hk,
