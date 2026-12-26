@@ -84,7 +84,40 @@ test('empty upstream snapshots do not replace the last good data', async () => {
       { TAOFLOW_KV: kv, TAOSTATS_API_KEY: 'test' },
       { waitUntil(promise) { task = promise; } });
     await assert.rejects(task, /empty Taostats subnet data/);
-    assert.equal(kv.values.get('taoflow_data'), previous);
+    const stored = await kv.get('taoflow_data', { type: 'json' });
+    assert.deepEqual(stored.subnets, JSON.parse(previous).subnets);
+    assert.equal(stored.meta.updatedAt, 'old');
+    assert.equal(stored.meta.refreshStatus.state, 'failed');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('optional metadata failure still updates core prices and retains prior labels', async () => {
+  const kv = new MemoryKV();
+  await kv.put('taoflow_data', JSON.stringify({
+    subnets: [{ id: 1, name: 'Previous name', priceChange: 4, isNew: true }],
+    meta: { updatedAt: 'old' },
+  }));
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async input => {
+    const url = new URL(input);
+    if (url.hostname === 'api.coingecko.com') return Response.json({ bittensor: { usd: 100 } });
+    if (url.pathname === '/v1/subnets/metrics') return Response.json({ data: [{ netuid: 1, emission: '100000000' }] });
+    if (url.pathname === '/v1/subnets/hyperparameters') return Response.json({ data: [{ netuid: 1, subnet_is_active: true }] });
+    if (url.pathname === '/v1/subnets/pools') return Response.json({ data: [{ netuid: 1, price: '0.75', tao_in_pool: '2000000000000' }] });
+    return Response.json({}, { status: 503 });
+  };
+  try {
+    let task;
+    await worker.scheduled({ cron: '*/20 * * * *' }, { TAOFLOW_KV: kv, TAOSTATS_API_KEY: 'test' },
+      { waitUntil(promise) { task = promise; } });
+    await task;
+    const data = await kv.get('taoflow_data', { type: 'json' });
+    assert.equal(data.subnets[0].price, 0.75);
+    assert.equal(data.subnets[0].name, 'Previous name');
+    assert.equal(data.subnets[0].priceChange, 4);
+    assert.equal(data.meta.refreshStatus.state, 'ok');
   } finally {
     globalThis.fetch = originalFetch;
   }
