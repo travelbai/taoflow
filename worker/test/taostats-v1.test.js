@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import worker from '../src/index.js';
+import worker, { shouldRunFullRefresh } from '../src/index.js';
 
 class MemoryKV {
   values = new Map();
@@ -22,10 +22,11 @@ test('core refresh joins v1 snapshots and preserves the frontend format', async 
     '/v1/subnets/pools/aggregate': [{ netuid: 1, price_change_1_day: '2.5' }],
     '/v1/subnets/registrations': [{ netuid: 1, timestamp: new Date().toISOString() }],
     '/v1/subnets/trades': [{ from_name: 'TAO', to_name: 'SN1', tao_value: '1500000000000' }],
+    '/v1/price/simple': [{ price: '100' }],
   };
   globalThis.fetch = async input => {
     const url = new URL(input);
-    if (url.hostname === 'api.coingecko.com') return Response.json({ bittensor: { usd: 100 } });
+    if (url.hostname === 'api.coingecko.com') throw new Error('CoinGecko should not be required');
     assert.ok(Object.hasOwn(responses, url.pathname), url.pathname);
     return Response.json({ data: responses[url.pathname], pagination: { total_pages: 1 } });
   };
@@ -80,8 +81,8 @@ test('empty upstream snapshots do not replace the last good data', async () => {
   globalThis.fetch = async () => Response.json({ data: [], pagination: { total_pages: 1 } });
   try {
     let task;
-    await worker.scheduled({ cron: '*/20 * * * *' },
-      { TAOFLOW_KV: kv, TAOSTATS_API_KEY: 'test' },
+    await worker.scheduled({ cron: '*/20 * * * *', scheduledTime: Date.parse('2026-12-26T13:20:00Z') },
+      { TAOFLOW_KV: kv, TAOSTATS_API_KEY: 'test', STAKING_WARMUP_COOLDOWN_MS: 0 },
       { waitUntil(promise) { task = promise; } });
     await assert.rejects(task, /empty Taostats subnet data/);
     const stored = await kv.get('taoflow_data', { type: 'json' });
@@ -110,7 +111,7 @@ test('optional metadata failure still updates core prices and retains prior labe
   };
   try {
     let task;
-    await worker.scheduled({ cron: '*/20 * * * *' }, { TAOFLOW_KV: kv, TAOSTATS_API_KEY: 'test' },
+    await worker.scheduled({ cron: '*/20 * * * *', scheduledTime: Date.parse('2026-12-26T13:20:00Z') }, { TAOFLOW_KV: kv, TAOSTATS_API_KEY: 'test', STAKING_WARMUP_COOLDOWN_MS: 0 },
       { waitUntil(promise) { task = promise; } });
     await task;
     const data = await kv.get('taoflow_data', { type: 'json' });
@@ -118,7 +119,15 @@ test('optional metadata failure still updates core prices and retains prior labe
     assert.equal(data.subnets[0].name, 'Previous name');
     assert.equal(data.subnets[0].priceChange, 4);
     assert.equal(data.meta.refreshStatus.state, 'ok');
+    assert.equal(data.meta.taoPrice, 100);
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('full refresh schedule stays on even UTC hours', () => {
+  assert.equal(shouldRunFullRefresh('*/20 * * * *', new Date('2026-12-26T12:00:30Z')), true);
+  assert.equal(shouldRunFullRefresh('*/20 * * * *', new Date('2026-12-26T12:20:00Z')), false);
+  assert.equal(shouldRunFullRefresh('*/20 * * * *', new Date('2026-12-26T13:00:00Z')), false);
+  assert.equal(shouldRunFullRefresh('0 */2 * * *', new Date('2026-12-26T13:00:00Z')), true);
 });

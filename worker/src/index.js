@@ -45,7 +45,11 @@ const APY_REPRESENTATIVE_MIN_STAKE = 1000;
 // take-map request from becoming a burst.
 const STAKING_WARMUP_BATCH_SIZE = 4;
 const STAKING_WARMUP_MAX_CONCURRENCY = 1;
-const STAKING_WARMUP_INTERVAL_MS = 750;
+const STAKING_WARMUP_INTERVAL_MS = 2500;
+// Core refresh already spends a burst of Taostats calls. Waiting a minute
+// before validator-yield warmup lets the shared quota recover so the last
+// subnet in the batch is not stranded on HTTP 429.
+const STAKING_WARMUP_COOLDOWN_MS = 60_000;
 const MAX_APY_NETUIDS = 200;
 
 // ─── Taostats helpers ────────────────────────────────────────────────────────
@@ -70,17 +74,53 @@ async function apiFetch(env, path, params = {}, retries = 3) {
   }
 }
 
-// Fetch all pages concurrently up to maxPages (200 items each)
+// Fetch pages serially up to maxPages (200 items each)
 async function fetchPages(env, path, params = {}, maxPages = 10) {
   const first = await apiFetch(env, path, { ...params, page: 1, limit: 200 });
   const totalPages = Math.min(first.pagination?.total_pages ?? 1, maxPages);
-  if (totalPages <= 1) return first.data ?? [];
-  const rest = await Promise.all(
-    Array.from({ length: totalPages - 1 }, (_, i) =>
-      apiFetch(env, path, { ...params, page: i + 2, limit: 200 }).then(r => r.data ?? [])
-    )
-  );
-  return [...(first.data ?? []), ...rest.flat()];
+  const firstRows = Array.isArray(first.data) ? first.data : [];
+  if (totalPages <= 1) return firstRows;
+  const rest = [];
+  // Keep pagination serial so a core refresh does not open a burst of
+  // follow-up pages while other Taostats resources are already in flight.
+  for (let page = 2; page <= totalPages; page++) {
+    const next = await apiFetch(env, path, { ...params, page, limit: 200 });
+    rest.push(...(Array.isArray(next.data) ? next.data : []));
+  }
+  return [...firstRows, ...rest];
+}
+
+function firstRow(payload) {
+  if (Array.isArray(payload?.data)) return payload.data[0] ?? null;
+  if (payload?.data && typeof payload.data === 'object') return payload.data;
+  return payload && typeof payload === 'object' ? payload : null;
+}
+
+async function fetchTaoUsdPrice(env, fallback = 0) {
+  try {
+    const resp = await apiFetch(env, '/price/simple');
+    const price = Number(firstRow(resp)?.price ?? 0);
+    if (price > 0) return price;
+  } catch (error) {
+    console.warn('taostats price unavailable', { status: error?.upstreamStatus ?? null });
+  }
+  try {
+    const resp = await fetch('https://api.coingecko.com/api/v3/simple/price?ids=bittensor&vs_currencies=usd', {
+      headers: { 'User-Agent': 'TaoFlow/2.0 (https://taoflow.pages.dev)' },
+    });
+    if (resp.ok) {
+      const price = Number((await resp.json())?.bittensor?.usd ?? 0);
+      if (price > 0) return price;
+    }
+  } catch {
+    // CoinGecko is only a fallback when Taostats price is unavailable.
+  }
+  return fallback;
+}
+
+function shouldRunFullRefresh(cron, now = new Date()) {
+  if (cron === '0 */2 * * *') return true;
+  return now.getUTCHours() % 2 === 0 && now.getUTCMinutes() < 20;
 }
 
 // ─── Refresh logic ───────────────────────────────────────────────────────────
@@ -156,19 +196,35 @@ function calculateFlows(currentTaoMap, history, now) {
   return flows;
 }
 
+async function fetchOptionalPages(env, path, params, maxPages, resource) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await fetchPages(env, path, params, maxPages);
+    } catch (error) {
+      console.warn('optional Taostats data unavailable', {
+        resource,
+        attempt: attempt + 1,
+        status: error?.upstreamStatus ?? null,
+      });
+      if (attempt === 0) await sleep(1500);
+    }
+  }
+  return null;
+}
+
 // The new API splits subnet and market snapshots into separate resources.
 async function fetchSubnetInputs(env, previousSubnets = []) {
-  const optional = (promise, resource) => promise.catch(error => {
-    console.warn('optional Taostats data unavailable', { resource, status: error?.upstreamStatus ?? null });
-    return null;
-  });
-  const [metrics, settings, identities, market, registrations] = await Promise.all([
+  const [metrics, settings] = await Promise.all([
     fetchPages(env, '/subnets/metrics', {}, 3),
     fetchPages(env, '/subnets/hyperparameters', {}, 3),
-    optional(fetchPages(env, '/subnets/identities', {}, 3), 'identities'),
-    optional(fetchPages(env, '/subnets/pools/aggregate', {}, 3), 'market'),
-    optional(fetchPages(env, '/subnets/registrations', { order_by: 'timestamp', order_dir: 'desc', timestamp_start: Math.floor(Date.now() / 1000) - 7 * 86400 }, 3), 'registrations'),
   ]);
+  const identities = await fetchOptionalPages(env, '/subnets/identities', {}, 3, 'identities');
+  const market = await fetchOptionalPages(env, '/subnets/pools/aggregate', {}, 3, 'market');
+  const registrations = await fetchOptionalPages(env, '/subnets/registrations', {
+    order_by: 'timestamp',
+    order_dir: 'desc',
+    timestamp_start: Math.floor(Date.now() / 1000) - 7 * 86400,
+  }, 3, 'registrations');
   if (!metrics.length || !settings.length) throw new Error('empty Taostats subnet data');
   const byId = rows => Object.fromEntries(rows.map(row => [row.netuid, row]));
   const settingsMap = byId(settings);
@@ -250,18 +306,14 @@ async function refreshCore(env) {
     env.TAOFLOW_KV.get('taoflow_data', { type: 'json' }),
     env.TAOFLOW_KV.get('taoflow_tao_history', { type: 'json' }),
   ]);
-  const [subnets, pools, priceResp] = await Promise.all([
+  const [subnets, pools] = await Promise.all([
     fetchSubnetInputs(env, cached?.subnets ?? []),
     fetchPages(env, '/subnets/pools', {}, 3),
-    fetch('https://api.coingecko.com/api/v3/simple/price?ids=bittensor&vs_currencies=usd', {
-      headers: { 'User-Agent': 'TaoFlow/2.0 (https://taoflow.pages.dev)' },
-    }).then(r => r.json()).catch(() => null),
   ]);
   if (!pools.length) throw new Error('empty Taostats pool data');
   const meta = cached?.meta ?? {};
   const prevSignals = cached?.signals ?? {};
-  const freshPrice = Number(priceResp?.bittensor?.usd ?? 0);
-  const taoPrice = freshPrice > 0 ? freshPrice : (meta.taoPrice ?? 0);
+  const taoPrice = await fetchTaoUsdPrice(env, meta.taoPrice ?? 0);
 
   // Build current total_tao snapshot for 4H flow calculation
   const currentTaoMap = {};
@@ -365,7 +417,7 @@ async function refresh(env) {
     apiFetch(env, '/subnets/registrations', { limit: 5, order_by: 'timestamp', order_dir: 'desc' }),
   ]);
 
-  const recycleFee = Math.round(rao(regCostResp.data?.registration_cost ?? 0));
+  const recycleFee = Math.round(rao(firstRow(regCostResp)?.registration_cost ?? 0));
   const prevFee = cached.meta?.recycleFee ?? 0;
   const prevUp = cached.meta?.recycleFeeUp ?? false;
   // Hold last direction across plateaus so the indicator reflects the trend, not just per-refresh delta
@@ -388,6 +440,7 @@ async function refresh(env) {
       recycleFee,
       recycleFeeUp,
       updatedAt: cached.meta.updatedAt, // keep Core's timestamp
+      fullRefreshStatus: { state: 'ok', checkedAt: new Date().toISOString() },
     },
   };
 
@@ -395,19 +448,52 @@ async function refresh(env) {
   return data;
 }
 
+async function refreshFullWithStatus(env) {
+  try {
+    return await refresh(env);
+  } catch (error) {
+    const status = {
+      state: 'failed',
+      checkedAt: new Date().toISOString(),
+      upstreamStatus: Number.isInteger(error?.upstreamStatus) ? error.upstreamStatus : null,
+      upstreamPath: typeof error?.upstreamPath === 'string' ? error.upstreamPath : null,
+    };
+    console.error('full refresh failed', status);
+    try {
+      const cached = await env.TAOFLOW_KV.get('taoflow_data', { type: 'json' });
+      if (cached) {
+        cached.meta = { ...cached.meta, fullRefreshStatus: status };
+        await env.TAOFLOW_KV.put('taoflow_data', JSON.stringify(cached));
+      }
+    } catch {
+      console.error('could not record full refresh status');
+    }
+    throw error;
+  }
+}
+
 // Fetch global validator take map (hotkey → take%), cached in KV for 7 days
 const TAKE_CACHE_KEY = 'taoflow_take_map';
-async function getTakeMap(env) {
+async function getTakeMap(env, { allowStale = false } = {}) {
   const cached = await env.TAOFLOW_KV.get(TAKE_CACHE_KEY, { type: 'json' });
-  if (cached && Date.now() - cached.ts < 7 * 24 * 60 * 60 * 1000) return cached.map;
-  const raw = await fetchPages(env, '/validators', {}, 10);
-  const map = {};
-  for (const v of raw) {
-    const hk = (typeof v.hotkey === 'string' ? v.hotkey : v.hotkey?.ss58) || '';
-    if (hk) map[hk] = +(Number(v.take ?? 0) * 100).toFixed(2);
+  const fresh = cached?.map && Date.now() - cached.ts < 7 * 24 * 60 * 60 * 1000;
+  if (fresh || (allowStale && cached?.map)) return cached.map;
+  try {
+    const raw = await fetchPages(env, '/validators', {}, 10);
+    const map = {};
+    for (const v of raw) {
+      const hk = (typeof v.hotkey === 'string' ? v.hotkey : v.hotkey?.ss58) || '';
+      if (hk) map[hk] = +(Number(v.take ?? 0) * 100).toFixed(2);
+    }
+    await env.TAOFLOW_KV.put(TAKE_CACHE_KEY, JSON.stringify({ map, ts: Date.now() }));
+    return map;
+  } catch (error) {
+    if (cached?.map && typeof cached.map === 'object') {
+      console.warn('using stale validator take map', { status: error?.upstreamStatus ?? null });
+      return cached.map;
+    }
+    throw error;
   }
-  await env.TAOFLOW_KV.put(TAKE_CACHE_KEY, JSON.stringify({ map, ts: Date.now() }));
-  return map;
 }
 
 function parseUpdatedAt(updatedAt) {
@@ -520,9 +606,21 @@ async function warmupStakingSnapshots(env, subnets) {
   // written and every selected subnet remains eligible for the next cron run.
   let takeMap;
   try {
-    takeMap = await getTakeMap(env);
+    // Commission changes slowly. A stale map is enough to refresh APY snapshots
+    // instead of blocking every subnet on a full validator-list refetch.
+    takeMap = await getTakeMap(env, { allowStale: true });
   } catch (error) {
     console.error('staking warm-up take map failed', { error: error?.message, netuids });
+    try {
+      await env.TAOFLOW_KV.put('taoflow_staking_status', JSON.stringify({
+        state: 'take_map_failed',
+        error: error?.message ?? 'unknown',
+        netuids,
+        checkedAt: new Date().toISOString(),
+      }));
+    } catch {
+      console.error('could not record staking warm-up status');
+    }
     return { selected: netuids, refreshed: 0 };
   }
 
@@ -533,10 +631,26 @@ async function warmupStakingSnapshots(env, subnets) {
     const batch = netuids.slice(index, index + STAKING_WARMUP_MAX_CONCURRENCY);
     await Promise.all(batch.map(async netuid => {
       try {
-        await fetchStakingForNetuid(env, netuid, takeMap);
+        try {
+          await fetchStakingForNetuid(env, netuid, takeMap);
+        } catch (error) {
+          if (error?.upstreamStatus !== 429) throw error;
+          await sleep(15000);
+          await fetchStakingForNetuid(env, netuid, takeMap);
+        }
         refreshed += 1;
       } catch (error) {
         console.error('staking warm-up refresh failed; preserving existing snapshot', { netuid, error: error?.message });
+        try {
+          await env.TAOFLOW_KV.put('taoflow_staking_status', JSON.stringify({
+            state: 'yield_failed',
+            netuid,
+            error: error?.message ?? 'unknown',
+            checkedAt: new Date().toISOString(),
+          }));
+        } catch {
+          console.error('could not record staking yield status');
+        }
       }
     }));
     if (index + STAKING_WARMUP_MAX_CONCURRENCY < netuids.length) await sleep(STAKING_WARMUP_INTERVAL_MS);
@@ -624,7 +738,7 @@ export default {
           );
         }
         if (opKind === 'full') {
-          const data = await refresh(env);
+          const data = await refreshFullWithStatus(env);
           return new Response(
             JSON.stringify({ ok: true, subnets: data.subnets.length, updatedAt: data.meta.updatedAt }),
             { status: 200, headers: { ...getCorsHeaders(request), 'Content-Type': 'application/json' } }
@@ -748,23 +862,34 @@ export default {
     });
   },
 
-  // core every 20 min, full every 2h
+  // One 20-minute cron owns core, full, and staking so the three Taostats
+  // workloads cannot stampede the same quota at the top of even hours.
   async scheduled(event, env, ctx) {
-    if (event.cron === '0 */2 * * *') {
-      ctx.waitUntil(refresh(env));
-    } else {
-      ctx.waitUntil((async () => {
-        const data = await refreshCoreWithStatus(env);
+    ctx.waitUntil((async () => {
+      let data = null;
+      if (event.cron !== '0 */2 * * *') {
+        data = await refreshCoreWithStatus(env);
+      }
+      if (shouldRunFullRefresh(event.cron, new Date(event.scheduledTime ?? Date.now()))) {
         try {
-          // Root has a Staking page but is intentionally absent from the
-          // active-subnet core list, so explicitly include it in pre-warming.
-          await warmupStakingSnapshots(env, [{ id: 0 }, ...data.subnets]);
+          data = await refreshFullWithStatus(env);
         } catch (error) {
-          // A staking warm-up failure must never make the core cron look failed.
-          console.error('staking warm-up failed after core refresh', { error: error?.message });
+          console.error('full refresh failed after core', { error: error?.message });
         }
-      })());
-    }
+      }
+      if (event.cron === '0 */2 * * *') return;
+      try {
+        const cooldownMs = Number(env.STAKING_WARMUP_COOLDOWN_MS);
+        await sleep(Number.isFinite(cooldownMs) && cooldownMs >= 0 ? cooldownMs : STAKING_WARMUP_COOLDOWN_MS);
+        const subnets = data?.subnets ?? (await env.TAOFLOW_KV.get('taoflow_data', { type: 'json' }))?.subnets ?? [];
+        // Root has a Staking page but is intentionally absent from the
+        // active-subnet core list, so explicitly include it in pre-warming.
+        await warmupStakingSnapshots(env, [{ id: 0 }, ...subnets]);
+      } catch (error) {
+        // A staking warm-up failure must never make the core cron look failed.
+        console.error('staking warm-up failed after core refresh', { error: error?.message });
+      }
+    })());
   },
 };
 
@@ -776,5 +901,6 @@ export {
   fetchStakingForNetuid,
   isStakingSnapshotStale,
   selectStakingWarmupNetuids,
+  shouldRunFullRefresh,
   warmupStakingSnapshots,
 };

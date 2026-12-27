@@ -131,6 +131,34 @@ test('warm-up selects stale Root first, then missing, invalid, and oldest expire
   assert.deepEqual(selected, [0, 2, 3, 5]);
 });
 
+test('warm-up prefers a stale take map without refetching validators', async () => {
+  const kv = new MemoryKV({
+    taoflow_take_map: JSON.stringify({
+      ts: Date.now() - 8 * 24 * 60 * 60 * 1000,
+      map: { 'warm-hotkey': 9 },
+    }),
+  });
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async input => {
+    const url = new URL(input);
+    calls.push(url.pathname);
+    if (url.pathname.endsWith('/validators/yield')) {
+      return jsonResponse({ data: [{ name: 'Warm', hotkey: 'warm-hotkey', stake: 2_000_000_000_000, one_day_apy: 0.12 }] });
+    }
+    throw new Error(`unexpected URL ${url}`);
+  };
+  try {
+    const result = await warmupStakingSnapshots(envWith(kv), [{ id: 1 }]);
+    assert.equal(result.refreshed, 1);
+    assert.equal(calls.some(path => path.endsWith('/validators')), false);
+    const snapshot = JSON.parse(kv.values.get('taoflow_staking_1'));
+    assert.equal(snapshot.data[0].commission, 9);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('warm-up shares one take map request and never exceeds configured concurrency', async () => {
   const kv = new MemoryKV();
   const originalFetch = globalThis.fetch;
